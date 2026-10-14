@@ -1,5 +1,5 @@
 import string
-from typing import List, Optional
+from typing import cast
 
 from verdict.core.primitive import Unit
 from verdict.scale import DiscreteScale, LikertScale, Scale
@@ -16,18 +16,16 @@ class JudgeUnit(Unit):
     class ResponseSchema(Schema):
         score: Scale = LikertScale()
 
-    def __init__(
-        self, scale: Optional[Scale] = None, explanation: bool = False, **kwargs
-    ):
+    def __init__(self, scale: Scale | None = None, explanation: bool = False, **kwargs):
         if scale is not None:
             self.OutputSchema = self.ResponseSchema = Schema.infer(score=scale)  # type: ignore
 
         self.scale = self.ResponseSchema.get_scale("score")
 
         if explanation:
-            self.OutputSchema = self.ResponseSchema = self.ResponseSchema.prepend(
+            self.OutputSchema = self.ResponseSchema = self.ResponseSchema.prepend(  # type: ignore[misc, assignment]
                 explanation=str
-            )  # type: ignore
+            )
 
         super().__init__(**kwargs)
 
@@ -37,7 +35,7 @@ class BestOfKJudgeUnit(Unit):
 
     class InputSchema(Schema):
         # need a sentinel for empty, but using [''] for now makes type inference simple
-        options: List[str] = Field(default=[""])
+        options: list[str] = Field(default=[""])
 
     class ResponseSchema(Schema):
         choice: DiscreteScale = DiscreteScale(["A", "B"])
@@ -48,7 +46,7 @@ class BestOfKJudgeUnit(Unit):
     def __init__(
         self,
         k: int = 2,
-        response_options: Optional[DiscreteScale] = None,
+        response_options: DiscreteScale | None = None,
         explanation: bool = False,
         original: bool = False,
         **kwargs,
@@ -62,7 +60,7 @@ class BestOfKJudgeUnit(Unit):
         )
         self.ResponseSchema = Schema.infer(choice=response_options)  # type: ignore
 
-        self.scale = self.ResponseSchema.get_scale("choice")
+        self.scale = cast(DiscreteScale, self.ResponseSchema.get_scale("choice"))
 
         if explanation:
             self.ResponseSchema = self.ResponseSchema.prepend(explanation=str)  # type: ignore
@@ -70,26 +68,28 @@ class BestOfKJudgeUnit(Unit):
 
         super().__init__(**kwargs)
 
-    def validate(self, input: InputSchema, response: ResponseSchema) -> bool:
+    def validate(self, input: InputSchema, response: ResponseSchema) -> None:
         if self.original:
-            assert len(input.options) != [""], (
+            assert input.options != [""], (
                 "Pass the options in InputSchema.options to index original choices."
             )
             assert len(input.options) == self.k, (
                 f"Number of input options must equal {self.k}"
             )
 
-    def process(self, input: InputSchema, response: ResponseSchema) -> OutputSchema:
+    def process(self, input: InputSchema, response: ResponseSchema) -> Schema:
         if not self.original:
             return response
 
+        # Scale-typed fields hold the raw model output at runtime
+        choice: str = response.choice  # type: ignore[assignment]
         fields = {
             "chosen": input.options[
-                self.scale.values.index(self.scale.value_mapping_fn(response.choice))
+                self.scale.values.index(self.scale.value_mapping_fn(choice))
             ]
         }
         if self.explanation:
-            fields["explanation"] = response.explanation
+            fields["explanation"] = response.explanation  # type: ignore[attr-defined]
 
         return self.OutputSchema(**fields)
 
@@ -104,7 +104,7 @@ class PairwiseJudgeUnit(BestOfKJudgeUnit):
 
     def __init__(
         self,
-        response_options: Optional[DiscreteScale] = None,
+        response_options: DiscreteScale | None = None,
         explanation: bool = False,
         original: bool = False,
         **kwargs,
@@ -128,7 +128,7 @@ class CategoricalJudgeUnit(BestOfKJudgeUnit):
 
     def __init__(
         self,
-        categories: Optional[DiscreteScale] = None,
+        categories: DiscreteScale | None = None,
         explanation: bool = False,
         original: bool = False,
         **kwargs,

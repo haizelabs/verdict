@@ -5,8 +5,12 @@ import re
 import signal
 import sys
 import threading
+from collections.abc import Callable
 from functools import wraps
-from typing import Any, Callable, Optional, Type
+from typing import Any, Concatenate, ParamSpec, TypeVar
+
+P = ParamSpec("P")
+R = TypeVar("R")
 
 
 def is_signal_safe():
@@ -29,15 +33,14 @@ def is_signal_safe():
         return False
 
     # Check if the interpreter is shutting down
-    if sys is None or threading is None:
-        return False
-
-    return True
+    return not (sys is None or threading is None)
 
 
-def keyboard_interrupt_safe(func: Callable[[Any], Any]) -> Callable[[Any], Any]:
+def keyboard_interrupt_safe(
+    func: Callable[Concatenate[Any, P], R],
+) -> Callable[Concatenate[Any, P], R]:
     @wraps(func)
-    def wrapped(self: Any, *args, **kwargs) -> Any:
+    def wrapped(self: Any, *args: P.args, **kwargs: P.kwargs) -> R:
         if is_signal_safe():
             original_handler = signal.getsignal(signal.SIGINT)
             signal.signal(
@@ -48,6 +51,7 @@ def keyboard_interrupt_safe(func: Callable[[Any], Any]) -> Callable[[Any], Any]:
                 return func(self, *args, **kwargs)
             except KeyboardInterrupt:
                 self.executor.graceful_shutdown()
+                return None  # type: ignore[return-value]
             finally:
                 signal.signal(signal.SIGINT, original_handler)
         else:
@@ -59,7 +63,7 @@ def keyboard_interrupt_safe(func: Callable[[Any], Any]) -> Callable[[Any], Any]:
 class DisableLogger:
     def __init__(self, logger_name: str, all: bool = False) -> None:
         self.logger = logging.getLogger(logger_name)
-        self.previous_level: Optional[int] = None
+        self.previous_level: int | None = None
         self.all = all
 
     def __enter__(self) -> None:
@@ -73,8 +77,11 @@ class DisableLogger:
         self.logger.setLevel(self.previous_level)  # type: ignore
 
 
-def lightweight(cls: Type) -> Type:
-    cls.lightweight = True
+T = TypeVar("T", bound=type)
+
+
+def lightweight(cls: T) -> T:
+    cls.lightweight = True  # type: ignore[attr-defined]
     return cls
 
 

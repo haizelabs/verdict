@@ -1,28 +1,21 @@
 from __future__ import annotations
 
+import builtins
 import concurrent.futures
 import copy
 import itertools
 import resource
 import threading
 from abc import ABC, abstractmethod
+from collections.abc import Callable, Collection, Iterator
 from contextlib import ExitStack, contextmanager
 from enum import Enum
 from pathlib import Path
 from typing import (
+    TYPE_CHECKING,
     Any,
-    Callable,
-    Collection,
-    ContextManager,
-    Dict,
     Generic,
-    List,
-    Optional,
-    Set,
-    Tuple,
-    Type,
     TypeVar,
-    Union,
 )
 
 import dill  # type: ignore[import-untyped]
@@ -41,12 +34,15 @@ from verdict.util.exceptions import (
 from verdict.util.log import logger as base_logger
 from verdict.util.tracing import ExecutionContext
 
+if TYPE_CHECKING:
+    from verdict.core.primitive import Unit
+
 
 class CascadingProperty:
     def __init__(
         self,
         name: str,
-        nodes_fn: Callable[[Any], Collection["Node"]] = lambda graph: graph.nodes,
+        nodes_fn: Callable[[Any], Collection[Node]] = lambda graph: graph.nodes,
         obj_fn: Callable[[Any], Any] = lambda unit: unit,
         default_factory: Callable[[], Any] = lambda: None,
     ):
@@ -67,10 +63,8 @@ class CascadingProperty:
                 setattr(node, self.name, value)
 
 
-def CascadingSetter(
-    attr_name: str, attr_type: Optional[Type] = Any
-) -> Callable[[Any], Self]:
-    def setter(self, value: attr_type = None) -> Self:
+def CascadingSetter(attr_name: str, attr_type: Any = Any) -> Callable[..., Any]:
+    def setter(self: Any, value: Any = None) -> Any:
         # Utilize CascadingProperty's __set__ via setattr
         setattr(self, attr_name, value or True)
         return self
@@ -80,8 +74,8 @@ def CascadingSetter(
 
 
 class Node(ABC):
-    dependencies: Set[Self]
-    dependents: Set[Self]
+    dependencies: builtins.set[Self]
+    dependents: builtins.set[Self]
 
     graph = CascadingProperty("_graph")
     source_input = CascadingProperty("_source_input")
@@ -107,9 +101,9 @@ class Node(ABC):
     idx = CascadingSetter("__idx")
 
     _ordering_timestamp: float
-    parent: Optional[Graph[Node]]
+    parent: Graph[Node] | None
 
-    def __init__(self, name: Optional[str] = None, **kwargs) -> None:
+    def __init__(self, name: str | None = None, **kwargs) -> None:
         self.name = name
 
         self.dependencies = set()
@@ -142,40 +136,40 @@ class Node(ABC):
         """
 
     @abstractmethod
-    def __rshift__(self, other: Union["Node", "Graph[Node]"]) -> None:
+    def __rshift__(self, other: Node | Graph[Node]) -> None:
         pass
 
     @abstractmethod
-    def link(self, other: Union["Node", "Graph[Node]"]) -> None:
+    def link(self, other: Node | Graph[Node]) -> None:
         pass
 
     @abstractmethod
-    def _materialize(self, context) -> Tuple[Self, Any]:
+    def _materialize(self, context) -> tuple[Self, Any]:
         pass
 
     @contextmanager
-    def freeze(self) -> ContextManager[None]:  # type: ignore
+    def freeze(self) -> Iterator[None]:
         try:
             yield
         finally:
             pass
 
     @contextmanager
-    def freeze_root_nodes(self) -> ContextManager[None]:  # type: ignore
+    def freeze_root_nodes(self) -> Iterator[None]:
         try:
             yield
         finally:
             pass
 
     @contextmanager
-    def freeze_leaf_nodes(self) -> ContextManager[None]:  # type: ignore
+    def freeze_leaf_nodes(self) -> Iterator[None]:
         try:
             yield
         finally:
             pass
 
     @contextmanager
-    def freeze_all_nodes(self) -> ContextManager[None]:  # type: ignore
+    def freeze_all_nodes(self) -> Iterator[None]:
         try:
             yield
         finally:
@@ -191,7 +185,7 @@ class Task(ABC):
         self.output = None  # NOTE: populated by implementation
 
     def is_ready(self) -> bool:
-        return all(dep.completed for dep in self.dependencies)
+        return all(dep.completed for dep in self.dependencies)  # type: ignore[attr-defined]
 
     @abstractmethod
     def execute(self, input_data: Any) -> Any:
@@ -218,8 +212,8 @@ class GraphExecutor:
 
     def __init__(
         self,
-        max_workers: Optional[int] = None,
-        execution_context: Optional["ExecutionContext"] = None,
+        max_workers: int | None = None,
+        execution_context: ExecutionContext | None = None,
     ) -> None:
         soft_fd_limit, hard_fd_limit = resource.getrlimit(resource.RLIMIT_NOFILE)
         requested_soft_fd_limit = min(
@@ -249,12 +243,12 @@ class GraphExecutor:
         self.execution_state = GraphExecutor.State.SUCCESS
         self.execution_state_lock = threading.Lock()
 
-        self.execution_pool: Set[Task] = set()
+        self.execution_pool: set[Unit] = set()
 
-        self.outputs: Dict[Task, Schema] = {}
-        self.input_data_map: Dict[Task, Schema] = {}
-        self.task_to_call_id: Dict[Task, str] = {}  # Track call_id for each task
-        self.task_to_trace_id: Dict[Task, str] = {}  # Track trace_id for each task
+        self.outputs: dict[Unit, Schema] = {}
+        self.input_data_map: dict[Unit, Schema] = {}
+        self.task_to_call_id: dict[Unit, str] = {}  # Track call_id for each task
+        self.task_to_trace_id: dict[Unit, str] = {}  # Track trace_id for each task
 
         from verdict.util.tracing import ExecutionContext
 
@@ -262,7 +256,7 @@ class GraphExecutor:
             execution_context or ExecutionContext()
         )
 
-        self.pending_tasks: Set[Task] = set()
+        self.pending_tasks: set[Unit] = set()
         self.active_task_count = 0
 
     def graceful_shutdown(self) -> None:
@@ -271,13 +265,13 @@ class GraphExecutor:
 
     def submit(
         self,
-        tasks: List["Unit"],  # noqa: F821 # type: ignore
+        tasks: list[Unit],
         input_data: Schema,
         leader: bool = False,
-        execution_context: Optional["ExecutionContext"] = None,
-        trace_id: str = None,
-        parent_id: str = None,
-    ) -> None:  # noqa: F821 # type: ignore[name-defined]
+        execution_context: ExecutionContext | None = None,
+        trace_id: str | None = None,
+        parent_id: str | None = None,
+    ) -> None:  # type: ignore[name-defined]
         execution_context = execution_context or self.execution_context
         with self.lock:
             for task in tasks:
@@ -309,10 +303,10 @@ class GraphExecutor:
 
     def _try_execute(
         self,
-        task: "Unit",  # noqa: F821 # type: ignore
+        task: Unit,
         leader: bool,
-        execution_context: Optional["ExecutionContext"] = None,
-    ) -> None:  # noqa: F821 # type: ignore[name-defined]
+        execution_context: ExecutionContext | None = None,
+    ) -> None:  # type: ignore[name-defined]
         execution_context = execution_context or self.execution_context
         logger = base_logger.bind(unit=".".join(task.prefix))
         with self.lock:
@@ -321,7 +315,9 @@ class GraphExecutor:
                 return
 
             task.leader = leader
-            task.shared.branch.update(ExecutionState.WAITING_FOR_RESOURCES, task)
+            task.shared.branch.update(  # type: ignore[union-attr]
+                ExecutionState.WAITING_FOR_RESOURCES, task
+            )
 
             if task.is_ready() and task not in self.execution_pool:
                 self.execution_pool.add(task)
@@ -330,7 +326,7 @@ class GraphExecutor:
                 input_data = self.input_data_map.get(task, Schema.empty())
                 if getattr(task, "accumulate", False):
                     input_data = Schema.of(values=[x[0] for x in input_data.values])  # type: ignore
-                    logger.debug(f"Accumulated {len(input_data.values)} values")
+                    logger.debug(f"Accumulated {len(input_data.values)} values")  # type: ignore[attr-defined]
 
                 task.thread_id = next(thread_counter)
 
@@ -352,11 +348,11 @@ class GraphExecutor:
     @base_logger.catch()
     def _execute_task(
         self,
-        task: "Unit",  # noqa: F821 # type: ignore
+        task: Unit,
         input_data: Schema,
         leader: bool,
-        execution_context: Optional["ExecutionContext"] = None,
-    ) -> None:  # noqa: F821 # type: ignore[name-defined]
+        execution_context: ExecutionContext | None = None,
+    ) -> None:  # type: ignore[name-defined]
         execution_context = execution_context or self.execution_context
         logger = base_logger.bind(unit=".".join(task.prefix), thread_id=task.thread_id)
         if self.is_complete.is_set():
@@ -364,7 +360,9 @@ class GraphExecutor:
             return
 
         logger.debug("Started executor thread")
-        task.shared.branch.update(ExecutionState.RUNNING, task)
+        task.shared.branch.update(  # type: ignore[union-attr]
+            ExecutionState.RUNNING, task
+        )
 
         try:
             # don't allow pinning if the prompt references the source sample
@@ -406,7 +404,9 @@ class GraphExecutor:
             with self.lock:
                 self.outputs[task] = task.output = output
         except Exception as e:
-            task.shared.branch.update(ExecutionState.FAILED, task)
+            task.shared.branch.update(  # type: ignore[union-attr]
+                ExecutionState.FAILED, task
+            )
 
             with self.execution_state_lock:
                 self.execution_state = GraphExecutor.State.FAILURE
@@ -414,7 +414,7 @@ class GraphExecutor:
 
             raise VerdictExecutionTimeError() from e
 
-    def _on_task_complete(self, task: "Unit") -> None:  # noqa: F821 # type: ignore[name-defined]
+    def _on_task_complete(self, task: Unit) -> None:
         logger = base_logger.bind(unit=".".join(task.prefix), thread_id=task.thread_id)
         if self.is_complete.is_set():
             logger.error("Exiting early since executor has been marked is_complete")
@@ -422,22 +422,22 @@ class GraphExecutor:
 
         with self.lock:
             output = self.outputs[task]
-            task.shared.branch.update(ExecutionState.COMPLETE, task)
+            task.shared.branch.update(  # type: ignore[union-attr]
+                ExecutionState.COMPLETE, task
+            )
 
             for dependent in task.dependents:
                 if getattr(dependent, "accumulate", False):
                     if dependent not in self.input_data_map:
                         self.input_data_map[dependent] = Schema.of(values=[])
-                    self.input_data_map[dependent].values.append(
+                    self.input_data_map[dependent].values.append(  # type: ignore[attr-defined]
                         (output, getattr(task, "_ordering_timestamp", 0))
-                    )  # type: ignore
+                    )
                     self.input_data_map[dependent].values.sort(key=lambda x: x[1])  # type: ignore
                 else:
                     self.input_data_map[dependent] = output
 
             task.completed = True
-
-            trace_id = self.task_to_trace_id.get(task, None)
 
             for dependent in task.dependents:
                 if all(dep.completed for dep in dependent.dependencies):
@@ -499,7 +499,7 @@ class GraphExecutor:
                 return
 
             file_name = None
-            for handler in base_logger._core.handlers.values():
+            for handler in base_logger._core.handlers.values():  # type: ignore[attr-defined]
                 if hasattr(handler._sink, "_file"):
                     file_name = handler._sink._file.name
 
@@ -519,20 +519,21 @@ class GraphExecutor:
             dill.dump(self, f)
 
     @staticmethod
-    def load(path: Path) -> "GraphExecutor":
+    def load(path: Path) -> GraphExecutor:
         with open(path, "rb") as f:
             return dill.load(f)
 
 
 T = TypeVar("T", bound="Node")
+N = TypeVar("N", bound="Node")
 
 
-class Graph(Generic[T], Node, ABC):
-    def __init__(self, node_type: Type[T]) -> None:
-        self.nodes: Set[T] = set()
+class Graph(Node, ABC, Generic[T]):
+    def __init__(self, node_type: type[T]) -> None:
+        self.nodes: set[T] = set()
         self.node_type = node_type
 
-    def add(self, node: Union[T, List[T]]) -> None:
+    def add(self, node: T | list[T]) -> None:
         assert isinstance(node, self.node_type)
         node.graph = self
         self.nodes.add(node)
@@ -583,21 +584,21 @@ class Graph(Generic[T], Node, ABC):
             node.set(attr, value)
 
     @property
-    def root_nodes(self) -> List[T]:
+    def root_nodes(self) -> list[T]:
         if hasattr(self, "_root_nodes"):
             return self._root_nodes
         else:
             return list(filter(lambda node: len(node.dependencies) == 0, self.nodes))
 
     @property
-    def leaf_nodes(self) -> List[T]:
+    def leaf_nodes(self) -> list[T]:
         if hasattr(self, "_leaf_nodes"):
             return self._leaf_nodes
         else:
             return list(filter(lambda node: len(node.dependents) == 0, self.nodes))
 
     @contextmanager
-    def freeze(self) -> ContextManager[None]:  # type: ignore
+    def freeze(self) -> Iterator[None]:
         """
         Freeze the root_nodes and leaf_nodes properties so that they can be iterated over
         without triggering a recomputation of the properties.
@@ -614,7 +615,7 @@ class Graph(Generic[T], Node, ABC):
                 del self._leaf_nodes
 
     @contextmanager
-    def freeze_leaf_nodes(self) -> ContextManager[None]:  # type: ignore
+    def freeze_leaf_nodes(self) -> Iterator[None]:
         """Freeze all leaf nodes within a single `with` block."""
         with ExitStack() as stack:
             # Enter `freeze` for all leaf nodes
@@ -623,7 +624,7 @@ class Graph(Generic[T], Node, ABC):
             yield
 
     @contextmanager
-    def freeze_root_nodes(self) -> ContextManager[None]:  # type: ignore
+    def freeze_root_nodes(self) -> Iterator[None]:
         """Freeze all leaf nodes within a single `with` block."""
         with ExitStack() as stack:
             # Enter `freeze` for all root nodes
@@ -632,31 +633,31 @@ class Graph(Generic[T], Node, ABC):
             yield
 
     @contextmanager
-    def freeze_all_nodes(self) -> ContextManager[None]:  # type: ignore
+    def freeze_all_nodes(self) -> Iterator[None]:
         """Freeze all nodes within a single `with` block."""
         with ExitStack() as stack:
             for node in self.nodes:
                 stack.enter_context(node.freeze())
             yield
 
-    def copy(self) -> "Graph[T]":
+    def copy(self) -> Self:
         return self.apply(lambda node: node.copy())
 
-    def clone(self) -> "Graph[T]":
+    def clone(self) -> Self:
         return self.apply(lambda node: node.clone())
 
-    def view(self) -> "Graph[T]":
+    def view(self) -> Self:
         return copy.copy(self)
 
     # avoid disturbing the relative ordering of nodes
-    def sort_by_timestamp(self, nodes: Collection[Node]) -> Collection[Node]:
+    def sort_by_timestamp(self, nodes: Collection[N]) -> list[N]:
         return sorted(nodes, key=lambda node: getattr(node, "_ordering_timestamp", 0))
 
-    def apply(self, fn: Callable[[T], T]) -> "Graph[T]":
+    def apply(self, fn: Callable[[T], T]) -> Self:
         # NOTE: only call apply on materialized graphs
         other = type(self)()  # type: ignore
 
-        old_to_new: Dict[T, T] = {}
+        old_to_new: dict[T, T] = {}
 
         def map_old_to_new(node: T) -> T:
             if node in old_to_new:
@@ -665,9 +666,7 @@ class Graph(Generic[T], Node, ABC):
             old_to_new[node] = fn(node).clear_dependencies()
             return old_to_new[node]
 
-        for node, dependents in list(
-            map(lambda node: (node, list(node.dependents)), self.sort())
-        ):
+        for node, dependents in [(node, list(node.dependents)) for node in self.sort()]:
             if len(dependents) == 0:
                 other.add(map_old_to_new(node))
             else:
@@ -677,8 +676,8 @@ class Graph(Generic[T], Node, ABC):
         return other
 
     # topological sort the nodes
-    def sort(self) -> List[T]:
-        def traverse(nodes: Collection[T]) -> List[T]:
+    def sort(self) -> list[T]:
+        def traverse(nodes: Collection[T]) -> list[T]:
             visited = set()
             sorted_nodes = []
 
@@ -703,7 +702,7 @@ class Graph(Generic[T], Node, ABC):
         from graphviz import Digraph  # type: ignore[import-untyped]
 
         def build_graphviz(
-            nodes: Collection[T], dot: Digraph, visited: Optional[Set[T]] = None
+            nodes: Collection[T], dot: Digraph, visited: set[T] | None = None
         ) -> None:
             if visited is None:
                 visited = set()
@@ -712,7 +711,9 @@ class Graph(Generic[T], Node, ABC):
                     continue
 
                 dot.node(
-                    str(id(node)), label=node.char, shape="box"
+                    str(id(node)),
+                    label=node.char,  # type: ignore[attr-defined]
+                    shape="box",
                 )  # , style='filled', fillcolor=node.color)
 
                 visited.add(node)

@@ -1,6 +1,7 @@
 import statistics
+from collections.abc import Callable
 from operator import attrgetter
-from typing import Any, Callable, List, Optional, Union
+from typing import Any
 
 from verdict.core.primitive import Unit
 from verdict.schema import Schema
@@ -14,33 +15,29 @@ class MapUnit(Unit):
     _char: str = "Map"
 
     accumulate: bool = True
-    map_func: Callable[[Union[Any, List[Any]]], Union[Any, List[Any]]]
+    map_func: Callable[[Any | list[Any]], Any | list[Any]]
 
     def __init__(
         self,
-        map_func: Callable[[Union[Any, List[Any]]], Union[Any, List[Any]]],
+        map_func: Callable[[Any | list[Any]], Any | list[Any]],
         **kwargs,
     ):
         super().__init__(**kwargs)
         self.data.map_func = lambda x: map_func(x)
 
     class InputSchema(Schema):
-        values: Union[Any, List[Any]]
+        values: Any | list[Any]
 
     class ResponseSchema(Schema):
-        values: Union[Any, List[Any]]
+        values: Any | list[Any]
 
     def execute(
-        self, input: InputSchema, execution_context: Optional[ExecutionContext] = None
-    ) -> ResponseSchema:
+        self, input: InputSchema, execution_context: ExecutionContext | None = None
+    ) -> Schema:
         if execution_context is None:
             execution_context = ExecutionContext()
 
-        call_name = (
-            self.__class__.__name__
-            or getattr(self, "_char", None)
-            or getattr(self, "char", None)
-        )
+        call_name = self.__class__.__name__
 
         with execution_context.trace_call(
             name=call_name,
@@ -68,30 +65,28 @@ class MapUnit(Unit):
 
 
 class FieldMapUnit(MapUnit):
-    fields: List[str]
+    fields: list[str]
 
     def __init__(
         self,
-        map_func: Callable[[Union[Any, List[Any]]], Union[Any, List[Any]]],
-        fields: Union[str, List[str]],
+        map_func: Callable[[Any | list[Any]], Any | list[Any]],
+        fields: str | list[str] | None,
         **kwargs,
     ):
         super().__init__(map_func, **kwargs)
+        if fields is None:
+            fields = []
         self.fields = fields if isinstance(fields, list) else [fields]
 
     def execute(
         self,
         input: MapUnit.InputSchema,
-        execution_context: Optional[ExecutionContext] = None,
-    ) -> MapUnit.ResponseSchema:
+        execution_context: ExecutionContext | None = None,
+    ) -> Schema:
         if execution_context is None:
             execution_context = ExecutionContext()
 
-        call_name = (
-            self.__class__.__name__
-            or getattr(self, "_char", None)
-            or getattr(self, "char", None)
-        )
+        call_name = self.__class__.__name__
 
         with execution_context.trace_call(
             name=call_name,
@@ -100,11 +95,11 @@ class FieldMapUnit(MapUnit):
             values = input.values
 
             if len(self.fields) == 0 and len(values) > 0:
-                self.fields = list(values[0].model_fields.keys())
+                self.fields = list(type(values[0]).model_fields.keys())
 
-            assert all(field in values[0].model_fields for field in self.fields), (
-                f"Fields {self.fields} not a subset of input {input.values}"
-            )
+            assert all(
+                field in type(values[0]).model_fields for field in self.fields
+            ), f"Fields {self.fields} not a subset of input {input.values}"
 
             result = Schema.of(
                 **{  # type: ignore
@@ -119,23 +114,26 @@ class FieldMapUnit(MapUnit):
 
     @staticmethod
     def from_fn(
-        fn: Callable[[List[Any]], Any], name: str
-    ) -> Callable[[Union[str, List[str]]], "FieldMapUnit"]:
-        return lambda fields=[]: FieldMapUnit(fn, fields, name=name)
+        fn: Callable[[list[Any]], Any], name: str
+    ) -> Callable[[str | list[str] | None], "FieldMapUnit"]:
+        def factory(fields: str | list[str] | None = None) -> FieldMapUnit:
+            return FieldMapUnit(fn, fields, name=name)
+
+        return factory
 
 
 class MeanPoolUnit(FieldMapUnit):
-    def __init__(self, fields: Union[str, List[str]] = []):
+    def __init__(self, fields: str | list[str] | None = None):
         super().__init__(statistics.mean, fields, name="MeanPool")
 
 
 class MaxPoolUnit(FieldMapUnit):
-    def __init__(self, fields: Union[str, List[str]] = []):
+    def __init__(self, fields: str | list[str] | None = None):
         super().__init__(statistics.mode, fields, name="MaxPool")
 
 
 class MeanVariancePoolUnit(FieldMapUnit):
-    def __init__(self, fields: Union[str, List[str]] = []):
+    def __init__(self, fields: str | list[str] | None = None):
         super().__init__(
             lambda x: Schema.inline(mean=float, variance=float)(  # type: ignore
                 mean=statistics.mean(x),
@@ -148,7 +146,7 @@ class MeanVariancePoolUnit(FieldMapUnit):
 
 __all__ = [
     "MapUnit",
+    "MaxPoolUnit",
     "MeanPoolUnit",
     "MeanVariancePoolUnit",
-    "MaxPoolUnit",
 ]
