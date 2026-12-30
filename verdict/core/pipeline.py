@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
 
 import rich.console
 import rich.layout
@@ -28,12 +28,15 @@ from verdict.util.tracing import (
     ensure_tracing_manager,
 )
 
+if TYPE_CHECKING:
+    import pandas as pd
+
 
 class Pipeline:
     name: str
     block: Block
     executor: GraphExecutor
-    default_tracer: Optional[Union[Tracer, List[Tracer]]]
+    default_tracer: TracingManager
 
     def __init__(
         self,
@@ -50,7 +53,7 @@ class Pipeline:
         super().__init__()
         self.name = name
         self.block = Block()
-        self.default_tracer: TracingManager = ensure_tracing_manager(tracer)
+        self.default_tracer = ensure_tracing_manager(tracer)
 
     def add_tracer(self, tracer: Tracer) -> None:
         """
@@ -62,7 +65,7 @@ class Pipeline:
         self.default_tracer.add_tracer(tracer)
 
     def copy(self) -> "Pipeline":
-        pipeline = Pipeline(self.name, tracer=self.tracer)
+        pipeline = Pipeline(self.name, tracer=self.default_tracer.tracers.copy())
         pipeline.block = self.block.copy()
         return pipeline
 

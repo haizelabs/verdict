@@ -4,8 +4,11 @@ from typing import Callable
 import networkx as nx
 import pytest
 
+from verdict import Pipeline
 from verdict.core.executor import Node
 from verdict.core.primitive import Block, Layer, Unit
+from verdict.schema import Schema
+from verdict.transform import MapUnit
 
 
 def with_block_wrap(_from, _to):
@@ -179,3 +182,50 @@ def test_nested_layers(a, a_wrapped, b, b_wrapped):
         graph.materialize().to_networkx(),
         nx.DiGraph([("a1", "b1"), ("b1", "c"), ("a2", "b2"), ("b2", "c")]),
     )
+
+
+def named_edges(block):
+    return {(a.name, b.name) for a in block.materialize().nodes for b in a.dependents}
+
+
+def test_reuse_does_not_change_other_graphs():
+    a, b, c, d = [Unit(name=name) for name in "abcd"]
+    tail = b >> c
+    first = a >> tail
+    second = a >> d >> tail
+    assert named_edges(first) == {("a", "b"), ("b", "c")}
+    assert named_edges(second) == {("a", "d"), ("d", "b"), ("b", "c")}
+    assert named_edges(tail) == {("b", "c")}
+
+
+def test_repeated_unit_in_grouped_pipeline(monkeypatch):
+    monkeypatch.setenv("VERDICT_NO_LOG", "1")
+    increment = MapUnit(lambda x: Schema.of(value=x.value + 1))
+    pipeline = Pipeline() >> (increment >> increment) >> increment
+    assert len(pipeline.block.materialize().nodes) == 3
+    outputs, leaves = pipeline.run(Schema.of(value=0))
+    assert sorted(outputs.values()) == [1, 2, 3]
+    assert [outputs[key] for key in leaves] == [3]
+
+    pipeline >>= increment
+    assert len(pipeline.block.leaf_nodes) == 1
+
+
+def test_chain_links_nested_block_boundaries():
+    a, b, c, d = [Unit(name=name) for name in "abcd"]
+    chain = Layer([a >> b, Block() >> Layer(c)], inner="chain", outer="last")
+    assert named_edges(chain >> d) == {("a", "b"), ("b", "c"), ("c", "d")}
+
+
+def test_cumulative_uses_growing_prefixes():
+    a, b, c, x, y, z = [Unit(name=name) for name in "abcxyz"]
+    graph = Layer([a, b, c], outer="cumulative") >> Layer([x, y, z])
+    # An unlabeled graph isomorphism would also accept reversed accumulation.
+    assert named_edges(graph) == {
+        ("a", "x"),
+        ("a", "y"),
+        ("b", "y"),
+        ("a", "z"),
+        ("b", "z"),
+        ("c", "z"),
+    }

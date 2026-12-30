@@ -278,6 +278,8 @@ class GraphExecutor:
         trace_id: str = None,
         parent_id: str = None,
     ) -> None:  # noqa: F821 # type: ignore[name-defined]
+        if not tasks:
+            raise ConfigurationError("Cannot execute a graph without root units.")
         execution_context = execution_context or self.execution_context
         with self.lock:
             for task in tasks:
@@ -436,8 +438,6 @@ class GraphExecutor:
                     self.input_data_map[dependent] = output
 
             task.completed = True
-
-            trace_id = self.task_to_trace_id.get(task, None)
 
             for dependent in task.dependents:
                 if all(dep.completed for dep in dependent.dependencies):
@@ -639,21 +639,20 @@ class Graph(Generic[T], Node, ABC):
                 stack.enter_context(node.freeze())
             yield
 
-    def copy(self) -> "Graph[T]":
+    def copy(self) -> Self:
         return self.apply(lambda node: node.copy())
 
-    def clone(self) -> "Graph[T]":
+    def clone(self) -> Self:
         return self.apply(lambda node: node.clone())
 
-    def view(self) -> "Graph[T]":
+    def view(self) -> Self:
         return copy.copy(self)
 
     # avoid disturbing the relative ordering of nodes
-    def sort_by_timestamp(self, nodes: Collection[Node]) -> Collection[Node]:
+    def sort_by_timestamp(self, nodes: Collection[T]) -> List[T]:
         return sorted(nodes, key=lambda node: getattr(node, "_ordering_timestamp", 0))
 
-    def apply(self, fn: Callable[[T], T]) -> "Graph[T]":
-        # NOTE: only call apply on materialized graphs
+    def apply(self, fn: Callable[[T], T]) -> Self:
         other = type(self)()  # type: ignore
 
         old_to_new: Dict[T, T] = {}
@@ -686,11 +685,12 @@ class Graph(Generic[T], Node, ABC):
                 if node in visited:
                     return
                 visited.add(node)
-                for dependent in node.dependents:
+                # Visit siblings in reverse order before reversing the traversal.
+                for dependent in reversed(self.sort_by_timestamp(node.dependents)):
                     visit(dependent)
                 sorted_nodes.append(node)
 
-            for root in nodes:
+            for root in reversed(self.sort_by_timestamp(nodes)):
                 visit(root)
 
             return sorted_nodes[::-1]
