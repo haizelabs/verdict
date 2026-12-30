@@ -234,10 +234,12 @@ class Unit(
             self.data.copy()
         )  # 2-level shallow copy (container reference + all values are copy.copy'd)
 
-        return new
+        return new.clear_dependencies()
 
     def clone(self) -> Self:
         new = self.copy()
+        # Dataset rows must accumulate inputs in the same order as the prototype.
+        new._ordering_timestamp = self._ordering_timestamp
         new.shared = self.shared.add(new)
 
         return new
@@ -528,6 +530,7 @@ class Layer(Graph[Node], Node, ModelConfigurable):  # type: ignore
     ):
         Graph.__init__(self, node_type=(Node, List[Node]))  # type: ignore
         Node.__init__(self)
+        self._ordering_timestamp = time.perf_counter()
 
         if isinstance(nodes, Node):
             nodes = [nodes]
@@ -562,13 +565,14 @@ class Layer(Graph[Node], Node, ModelConfigurable):  # type: ignore
         return self.order
 
     def copy(self) -> Self:
+        # The constructor already copies each child.
         copy = type(self)(
-            list(map(lambda node: node.copy(), self.order)),
+            self.order,
             inner=self.how_inner,
             outer=self.how_outer,
         )
-        copy.leaf_idx = self.leaf_idx
-        copy.root_idx = self.root_idx
+        copy.leaf_idx = self.leaf_idx.copy()
+        copy.root_idx = self.root_idx.copy()
         return copy
 
     def clone(self) -> Self:
@@ -590,26 +594,6 @@ class Layer(Graph[Node], Node, ModelConfigurable):  # type: ignore
         order = []
         context = context.copy()
 
-        if self.how_inner == LinkType.Inner.CHAIN:
-            with self.freeze_all_nodes():
-                for i, node in enumerate(list(self.order)):
-                    self.remove(node)
-
-                    with node.freeze(), node.freeze_all_nodes():
-                        self.add(
-                            materialized := node._materialize(
-                                context.copy().add_prefix(f"layer[{i}]")
-                            )[0]
-                        )
-
-                    order.append(materialized)
-
-                for previous, current in zip(order[:-1], order[1:]):
-                    previous >> current
-
-                self.order = order
-                return self, context
-
         for i, node in enumerate(self.order):
             self.remove(node)
             self.add(
@@ -618,6 +602,12 @@ class Layer(Graph[Node], Node, ModelConfigurable):  # type: ignore
                 )[0]
             )
             order.append(materialized)
+
+        if self.how_inner == LinkType.Inner.CHAIN:
+            # Connect the materialized endpoints of adjacent children.
+            for previous, current in zip(order, order[1:]):
+                previous.link(current)
+
         self.order = order
         return self, context
 
@@ -642,7 +632,7 @@ class Layer(Graph[Node], Node, ModelConfigurable):  # type: ignore
                     other.freeze_root_nodes(),
                 ):
                     for a_idx, a in enumerate(self.leaf_nodes):
-                        for b in other.root_nodes[: a_idx + 1]:
+                        for b in other.root_nodes[a_idx:]:
                             a.link(b)
                 return
 
@@ -697,29 +687,30 @@ class Block(Graph[Union[Unit, Layer]], Node, ModelConfigurable):
 
         self.use_root = True
 
+    def apply(self, fn: Callable[[Union[Unit, Layer]], Union[Unit, Layer]]) -> Self:
+        block = super().apply(fn)
+        block.use_root = self.use_root
+        return block
+
     def __rshift__(self, other: Union[Unit, Layer, "Block"]) -> "Block":  # type: ignore
-        other.graph = self
+        # Edges live on the nodes. Each occurrence needs its own nodes, even
+        # when a stage or subgraph is used twice in the same pipeline.
+        sources = self.root_nodes if self.use_root else self.leaf_nodes
+        if isinstance(other, Block):
+            incoming = other.copy()
+            targets = incoming.root_nodes
+            for node in incoming.nodes:
+                self.add(node)
+        elif isinstance(other, (Unit, Layer)):
+            target = other.copy()
+            self.add(target)
+            targets = [target]
+        else:
+            return NotImplemented
 
-        if isinstance(other, Block):  # merge blocks, update .graph
-            with self.freeze(), other.freeze():
-                for root in list(other.root_nodes):
-                    if len(self.leaf_nodes) == 0:
-                        self.add(root)
-                    else:
-                        for leaf in list(
-                            self.root_nodes if self.use_root else self.leaf_nodes
-                        ):
-                            self.setup_link(leaf, root)
-            self.nodes.update(other.nodes)
-            return self
-
-        if len(self.nodes) == 0:  # empty block just adds the node
-            self.add(other)
-            return self.leaf_view()
-
-        with self.freeze():
-            for leaf in list(self.root_nodes if self.use_root else self.leaf_nodes):
-                self.setup_link(leaf, other)
+        for source in sources:
+            for target in targets:
+                self.setup_link(source, target)
 
         return self.leaf_view()
 
@@ -749,25 +740,39 @@ class Block(Graph[Union[Unit, Layer]], Node, ModelConfigurable):
             return self.copy()._materialize(context, init=False)
 
         materialized = Block()
+        materialized.use_root = self.use_root
         context.root_block = context.root_block or materialized
         if context.parent_branch:
             context.parent_branch = context.parent_branch.add("Block")
 
-        source_to_destination: Dict[Union[Unit, Layer], Union[Unit, Layer]] = {}
+        if context.root_block is not materialized:
+            # Nested blocks keep their original entry and exit primitives, including
+            # layer selectors, even after a surrounding chain adds more edges.
+            materialized._root_nodes = self.root_nodes
+            materialized._leaf_nodes = self.leaf_nodes
+
+        # A cached node must carry its full path when it becomes a source.
+        source_to_destination: Dict[
+            Union[Unit, Layer], Tuple[Union[Unit, Layer], MaterializationContext]
+        ] = {}
 
         def map_to_destination(
-            node: Union[Unit, Layer], context: MaterializationContext
+            node: Union[Unit, Layer],
+            context: MaterializationContext,
+            prefix: str = "block",
         ) -> Tuple[Union[Unit, Layer], MaterializationContext]:
             if node not in source_to_destination:
-                source_to_destination[node], context = node._materialize(
-                    context.copy().add_prefix("block")
+                source_to_destination[node] = node._materialize(
+                    context.copy().add_prefix(prefix)
                 )
 
-            return source_to_destination[node], context
+            return source_to_destination[node]
 
-        for source, dependents in list(
-            map(lambda node: (node, list(node.dependents)), self.sort())
-        ):
+        # Snapshot edges before materialization clears the declaration graph.
+        edges = [
+            (node, self.sort_by_timestamp(node.dependents)) for node in self.sort()
+        ]
+        for source, dependents in edges:
             materialized_source, source_context = map_to_destination(source, context)
             materialized_source.graph = materialized
 
@@ -775,10 +780,12 @@ class Block(Graph[Union[Unit, Layer]], Node, ModelConfigurable):
                 materialized.add(materialized_source)
                 continue
 
-            for dependent in dependents:
-                materialized_dependent, dependent_context = map_to_destination(
-                    dependent, source_context
-                )  # type: ignore
+            for i, dependent in enumerate(dependents):
+                # Explicit branches may contain identical anonymous units.
+                prefix = f"block[{i}]" if len(dependents) > 1 else "block"
+                materialized_dependent, _ = map_to_destination(
+                    dependent, source_context, prefix
+                )
                 materialized_dependent.graph = materialized
 
                 materialized_source.link(materialized_dependent)
